@@ -4,3 +4,8 @@ dist/
 __pycache__/
 .pytest_cache/
 *.egg-info/
+
+# Credentials belong in environment variables or Railway Variables, never Git.
+.env
+.env.*
+!.env.example
