@@ -19,6 +19,9 @@ TOOL_NAMES = {
 }
 
 
+REMOTE_TOOL_NAMES = TOOL_NAMES - {"shopify_bulk_query", "shopify_bulk_poll"}
+
+
 def clean_env():
     return {key: value for key, value in os.environ.items()
             if not key.startswith(("SHOPIFY_", "MCP_", "RAILWAY_", "FASTMCP_"))}
@@ -65,7 +68,7 @@ def test_remote_entrypoint():
                 async with streamable_http_client(base + "/mcp", http_client=http) as (read, write, _):
                     async with ClientSession(read, write) as client:
                         await client.initialize()
-                        assert {t.name for t in (await client.list_tools()).tools} == TOOL_NAMES
+                        assert {t.name for t in (await client.list_tools()).tools} == REMOTE_TOOL_NAMES
                         result = await client.call_tool("shopify_list_stores", {})
                         assert not result.isError and result.content[0].text == "[]"
 
