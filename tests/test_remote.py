@@ -123,6 +123,12 @@ def test_remote_tools_and_store_isolation(remote_config, monkeypatch, caplog):
                 data = {"node": {"id": body["variables"]["id"], "status": "COMPLETED"}}
             elif "ShopifyQL" in query:
                 data = {"shopifyqlQuery": {"tableData": {"rows": [{"sales": 17 if alias == "d2c" else 29}]}}}
+            elif "FulfillmentReport" in query:
+                data = {"orders": {"nodes": [{
+                    "tags": [f"fixture-{alias}"],
+                    "fulfillmentOrders": {"nodes": [{"status": "OPEN", "assignedLocation": {"name": f"{alias} warehouse"}}]},
+                    "fulfillments": [{"status": "SUCCESS", "totalQuantity": 3 if alias == "d2c" else 5}],
+                }]}}
             elif "orders(" in query:
                 if "Parallel" in query:
                     parallel_barrier.wait()
@@ -177,6 +183,16 @@ def test_remote_tools_and_store_isolation(remote_config, monkeypatch, caplog):
                             assert result["data"]["__type"]["name"] == "Product"
                             result = await call("shopify_shopifyql", {"shop": alias, "query": "FROM sales SHOW total_sales"})
                             assert result["data"]["shopifyqlQuery"]["tableData"]["rows"][0]["sales"] == (17 if alias == "d2c" else 29)
+                        fulfillment_query = "query FulfillmentReport { orders(first: 10) { nodes { tags fulfillmentOrders(first: 5) { nodes { status assignedLocation { name } } } fulfillments(first: 10) { status totalQuantity } } } }"
+                        for alias in ("d2c", "b2b"):
+                            report = await call("shopify_graphql_query", {"shop": alias, "query": fulfillment_query})
+                            order = report["data"]["orders"]["nodes"][0]
+                            assert order["tags"] == [f"fixture-{alias}"]
+                            assert order["fulfillmentOrders"]["nodes"][0]["assignedLocation"]["name"] == f"{alias} warehouse"
+                            assert order["fulfillments"][0]["totalQuantity"] == (3 if alias == "d2c" else 5)
+                            before = len(calls)
+                            blocked = await client.call_tool("shopify_graphql_query", {"shop": alias, "query": "{ orders(first:10) { nodes { fulfillmentOrders(first:5) { nodes { destination { address1 } } } } } }"})
+                            assert blocked.isError and len(calls) == before
                         # Cloud mode deliberately does not expose presigned bulk exports.
                         for tool in ("shopify_bulk_query", "shopify_bulk_poll"):
                             result = await client.call_tool(tool, {"shop": "d2c"})

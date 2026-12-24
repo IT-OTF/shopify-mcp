@@ -250,7 +250,8 @@ Remote mode checks the requested GraphQL field paths, including fields inside
 aliases and fragments, before any Shopify call. Only the reviewed API version
 is accepted. Orders, line items, refunds, products and variants, inventory,
 locations, discounts, draft orders, B2B companies and gift-card balances are
-available through approved fields. Direct customer and contact objects,
+available through approved fields. Order tags, fulfillment-order status and quantities,
+assigned warehouse names, shipment status and delivery timestamps are also approved. Direct customer and contact objects,
 addresses, private notes, arbitrary metafields/JSON, payment details and gift
 card codes are denied. Search filters on customer-related business resources
 are restricted. The policy can be extended via reviewed code changes when
@@ -265,6 +266,51 @@ available. Shopify data returned by the connector is still commercially
 sensitive; permitted titles, business names and other merchant-entered fields
 may contain personal data. The policy is not a guarantee of PII-free text, nor
 a replacement for individual access decisions.
+
+
+
+For order-based fulfillment reporting, use a bounded selection such as:
+
+```graphql
+{
+  orders(first: 50, query: "tag:wholesale") {
+    nodes {
+      id
+      name
+      tags
+      fulfillmentOrders(first: 10) {
+        nodes {
+          status
+          requestStatus
+          assignedLocation { name location { id } }
+          lineItems(first: 20) { nodes { sku totalQuantity remainingQuantity } }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+      fulfillments(first: 10) {
+        status
+        displayStatus
+        createdAt
+        deliveredAt
+        totalQuantity
+      }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+```
+
+Use an explicit `first` between 1 and 250 for the shipment list; it is not a
+cursor connection. Normal nested fan-out limits still apply. When complete
+fulfillment-order coverage is required, Shopify also requires the appropriate
+read-only fulfillment-order scopes for the locations used by the store
+(`read_merchant_managed_fulfillment_orders` and/or
+`read_third_party_fulfillment_orders`, or
+`read_assigned_fulfillment_orders` for fulfillment services). Shopify may
+return only the subset permitted by the app scopes. No write scope is needed.
+Do not put contact information or other sensitive details in order tags.
+Delivery addresses, tracking numbers/URLs, private fulfillment instructions,
+and notes are not approved fields.
 
 Remote bulk export launch, poll, and cancel are not exposed. Signed download
 URLs can grant direct access to a large export without the MCP bearer token.
