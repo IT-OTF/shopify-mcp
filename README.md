@@ -117,9 +117,9 @@ Tool replies mirror the underlying call rather than a uniform envelope. `shopify
 
 Each release lists the package version, the `.mcpb` sha256 and the production commit it was derived from in CHANGELOG.md. CI runs the tests and a clean install of the built wheel on every push.
 
-## Privacy Policy
+## Privacy Policy (local mode)
 
-This connector runs locally, on your own machine, under your own Shopify credentials. It is a thin read-only bridge between your MCP client and Shopify's Admin API.
+In local mode, this connector runs locally, on your own machine, under your own Shopify credentials. It is a thin read-only bridge between your MCP client and Shopify's Admin API.
 
 - **Data collection:** The connector collects no personal data and contains no telemetry, analytics, or external reporting. It does not phone home.
 - **Data usage:** Shopify store data you query is returned to your local MCP client to fulfill your request, and is not used for any other purpose.
@@ -149,3 +149,94 @@ We write about building production MCP servers and AI agents at [scalably.io/blo
 - [Rate limits](https://shopify.dev/docs/api/usage/rate-limits)
 - [Bulk operations](https://shopify.dev/docs/api/usage/bulk-operations/queries)
 - [ShopifyQL](https://shopify.dev/docs/api/shopifyql)
+
+## Private remote pilot (Railway + Claude)
+
+This fork supports the original local stdio command and a separate authenticated
+Streamable HTTP entry point at `/mcp`. The same six Shopify tools are exposed;
+their existing read-only query restrictions remain active. This is a reporting
+pilot, not a replacement for store editing workflows.
+
+### Configure Railway
+
+1. In Railway, create a service from this GitHub fork and choose the
+   `feature/remote-mcp` branch during testing. Railway automatically detects
+   the Dockerfile, which configures the non-root Python runtime and startup.
+   In the Deploy settings, set Healthcheck Path to `/healthz`, timeout to 120
+   seconds, and restart on failure. New Railway services no longer support
+   legacy railway.toml config; the dashboard settings are sufficient.
+   Dependencies used for remote hosting are constrained to the tested
+   versions in `requirements-railway.txt`.
+2. Generate a public HTTPS domain in the service networking settings. Railway
+   terminates TLS and injects `PORT` and `RAILWAY_PUBLIC_DOMAIN`. If using a
+   custom domain, set `MCP_PUBLIC_HOST` to that hostname (no protocol or path).
+3. In Railway Variables, set `MCP_BEARER_TOKEN` to a unique random credential
+   generated locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+   Save it securely. The service refuses to start without a valid token and
+   hostname. Never include it in a URL, screenshot, commit or chat.
+4. Configure both shops via the following Railway Variables. The app must be
+   installed on each corresponding store, with only necessary read scopes.
+   Use separate credentials for each shop when appropriate.
+
+   | Alias | Variables |
+   |---|---|
+   | `d2c` | `SHOPIFY_STORE_D2C_DOMAIN`, `SHOPIFY_STORE_D2C_CLIENT_ID`, `SHOPIFY_STORE_D2C_CLIENT_SECRET` |
+   | `b2b` | `SHOPIFY_STORE_B2B_DOMAIN`, `SHOPIFY_STORE_B2B_CLIENT_ID`, `SHOPIFY_STORE_B2B_CLIENT_SECRET` |
+
+   Use each shop's `.myshopify.com` admin domain, not its storefront URL.
+   For legacy access tokens, use the corresponding `_ACCESS_TOKEN` variable
+   instead of the client ID/secret pair. Do not commit a populated .env file.
+   The server can start without store credentials to test the MCP handshake;
+   it cannot read Shopify until credentials are supplied.
+
+5. Deploy and confirm Railway reports healthy. `GET /healthz` returns only
+   `ok`; it does not establish that Shopify credentials are correct.
+   All MCP requests, including initialization and tool listing, require the
+   bearer credential.
+
+### Connect Claude
+
+Add a custom remote MCP connector with URL
+`https://<railway-public-host>/mcp`. Use its Request headers settings
+to set `Authorization` to `Bearer <your MCP token>` (not Shopify's token).
+See [Claude's connector instructions](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities).
+
+This fixed credential authorizes both shops: keep the pilot restricted to a
+trusted individual; do not enable team-wide access. If multiple users need
+different permissions, replace the shared credential with per-user OAuth
+and store-level authorization before sharing it. Rotate the bearer token
+in Railway and Claude immediately if it is exposed.
+
+Try `shopify_list_stores`, then ask Claude for a product count in each alias
+separately and compare against the correct Shopify admin. Ask for a small sales
+report for each shop and compare against Shopify's reporting dashboard.
+Do not enable unnecessary customer PII or broad read scopes. Bulk operations
+can start/cancel export jobs and return temporary download URLs; treat those
+as sensitive. The underlying API can return any data permitted by the
+configured app scopes, not just aggregates.
+
+### Local tests (no real Shopify credentials)
+
+```sh
+python -m venv .venv
+. .venv/bin/activate
+pip install -c requirements-railway.txt '.[dev,remote]'
+pytest -q
+```
+
+The offline tests cover the original read-only parser and manifests, the
+authenticated MCP handshake and all six tools through mocked Shopify responses,
+separate alias routing and token refresh, invalid credentials, and request
+host/origin validation, plus real local subprocess smoke tests for both entry
+points. An actual Railway deployment and Claude-to-Shopify
+acceptance test are separate steps requiring service accounts and credentials.
+
+### Remote hosting privacy
+
+The upstream Privacy Policy above describes the local-only mode. In remote mode,
+Railway hosts the server and Claude connects over HTTPS; queried Shopify data
+is sent to the requesting MCP client. The service stores credentials in its
+environment and tokens in memory, not in Git; access logs are disabled.
+Railway and the MCP client have their own data processing and retention
+policies. Keep real credentials out of the public repository, restrict
+connector access and review the providers' data policies before production use.

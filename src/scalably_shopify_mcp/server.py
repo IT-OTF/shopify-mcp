@@ -845,8 +845,8 @@ def shopify_shopifyql(
 # --- Main ---
 
 
-def main() -> None:
-    """Start the server. Credentials are optional at startup: `tools/list` works
+def initialize() -> None:
+    """Load store configuration. Credentials are optional at startup: `tools/list` works
     with zero stores configured; a tool call that needs a store fails with a
     clear error from `_resolve_store` instead of the process refusing to boot.
     """
@@ -864,7 +864,14 @@ def main() -> None:
             "  (b) SHOPIFY_STORE_<ALIAS>_DOMAIN + SHOPIFY_STORE_<ALIAS>_CLIENT_ID + SHOPIFY_STORE_<ALIAS>_CLIENT_SECRET (one set per store)\n"
             "  (c) SHOPIFY_DOMAIN + (SHOPIFY_ACCESS_TOKEN OR SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET) - single store only"
         )
-    mcp.run()
+    _TOKEN_CACHE.clear()
+    _STORE_META.clear()
+
+
+def main() -> None:
+    """Start the original local stdio server."""
+    initialize()
+    mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":
