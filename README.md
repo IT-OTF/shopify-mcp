@@ -153,14 +153,16 @@ We write about building production MCP servers and AI agents at [scalably.io/blo
 ## Private remote pilot (Railway + Claude)
 
 This fork supports the original local stdio command and a separate authenticated
-Streamable HTTP entry point at `/mcp`. The same six Shopify tools are exposed;
-their existing read-only query restrictions remain active. This is a reporting
-pilot, not a replacement for store editing workflows.
+Streamable HTTP entry point at `/mcp`. The original six-tool local mode is unchanged. The remote mode provides four
+reporting tools: store discovery, approved GraphQL reads, schema introspection
+and aggregate ShopifyQL. The remote server denies every mutation and does not
+expose bulk export URLs. This is read-only reporting, not store editing.
 
 ### Configure Railway
 
 1. In Railway, create a service from this GitHub fork and choose the
-   `feature/remote-mcp` branch during testing. Railway automatically detects
+   security review branch in an isolated test service. Do not change the
+   working deployment's branch until the review is approved. Railway automatically detects
    the Dockerfile, which configures the non-root Python runtime and startup.
    In the Deploy settings, set Healthcheck Path to `/healthz`, timeout to 120
    seconds, and restart on failure. New Railway services no longer support
@@ -210,10 +212,9 @@ in Railway and Claude immediately if it is exposed.
 Try `shopify_list_stores`, then ask Claude for a product count in each alias
 separately and compare against the correct Shopify admin. Ask for a small sales
 report for each shop and compare against Shopify's reporting dashboard.
-Do not enable unnecessary customer PII or broad read scopes. Bulk operations
-can start/cancel export jobs and return temporary download URLs; treat those
-as sensitive. The underlying API can return any data permitted by the
-configured app scopes, not just aggregates.
+Do not enable unnecessary customer PII or broad read scopes. Use cursor pagination for large reports. Remote bulk operations are disabled
+because signed export URLs would move access outside this connector's security
+boundary. The remote policy allows only reviewed business field paths.
 
 ### Local tests (no real Shopify credentials)
 
@@ -225,10 +226,10 @@ pytest -q
 ```
 
 The offline tests cover the original read-only parser and manifests, the
-authenticated MCP handshake and all six tools through mocked Shopify responses,
+authenticated MCP handshake and the four remote tools through mocked Shopify responses,
 separate alias routing and token refresh, invalid credentials, and request
-host/origin validation, plus real local subprocess smoke tests for both entry
-points. An actual Railway deployment and Claude-to-Shopify
+host/origin validation, privacy-policy bypass cases, paginated reporting, rate
+limits, parallel token refresh, and local subprocess smoke tests for both entry points. An actual Railway deployment and Claude-to-Shopify
 acceptance test are separate steps requiring service accounts and credentials.
 
 ### Remote hosting privacy
@@ -240,3 +241,95 @@ environment and tokens in memory, not in Git; access logs are disabled.
 Railway and the MCP client have their own data processing and retention
 policies. Keep real credentials out of the public repository, restrict
 connector access and review the providers' data policies before production use.
+
+## Remote production security
+
+### Data boundary
+
+Remote mode checks the requested GraphQL field paths, including fields inside
+aliases and fragments, before any Shopify call. Only the reviewed API version
+is accepted. Orders, line items, refunds, products and variants, inventory,
+locations, discounts, draft orders, B2B companies and gift-card balances are
+available through approved fields. Direct customer and contact objects,
+addresses, private notes, arbitrary metafields/JSON, payment details and gift
+card codes are denied. Search filters on customer-related business resources
+are restricted. The policy can be extended via reviewed code changes when
+a reporting integration needs additional fields. Schema introspection is
+metadata only; it does not override this access policy.
+
+ShopifyQL accepts only approved aggregate metrics, business dimensions and
+simple filters on those dimensions. It rejects the customers dataset and
+personal contact fields. Shopify may require Level 2 protected-customer-data
+access even for aggregate ShopifyQL. Do not enable that solely because it is
+available. Shopify data returned by the connector is still commercially
+sensitive; permitted titles, business names and other merchant-entered fields
+may contain personal data. The policy is not a guarantee of PII-free text, nor
+a replacement for individual access decisions.
+
+Remote bulk export launch, poll, and cancel are not exposed. Signed download
+URLs can grant direct access to a large export without the MCP bearer token.
+Use cursor pagination for normal reporting. If a very large workflow
+requires streaming exports, design an authenticated export delivery path
+before enabling bulk functionality. Do not silently re-enable the local tools.
+
+### Capacity and dashboard workloads
+
+Limits apply per running replica, shared by users of the connector:
+
+| Variable | Default | Valid range | Purpose |
+|---|---:|---:|---|
+| MCP_REQUESTS_PER_MINUTE | 240 | 30–1200 | Sustained authenticated HTTP requests across both stores |
+| MCP_REQUEST_BURST | 80 | 10–300 | Short bursts at dashboard refresh |
+| MCP_MAX_CONCURRENT | 16 | 2–64 | In-flight authenticated requests and bounded blocking API workers |
+| MCP_MAX_REQUEST_BYTES | 1048576 | 65536–4194304 | MCP request-body ceiling |
+| MCP_MAX_RESPONSE_BYTES | 8388608 | 1048576–33554432 | Decoded Shopify response and tool-result ceiling |
+
+Authenticated over-limit requests receive HTTP 429 with Retry-After; retry
+with backoff. Invalid credentials use a separate bounded global budget and
+cannot consume the authenticated request budget. Health probes disclose only
+process health. Upstream throttling remains separate, and normal GraphQL
+cursor pagination supports Shopify's 250-item page size. Nested fan-out
+and exceptionally complex selections are bounded; split very wide queries
+across pages or stores. Automatic token refresh synchronizes per Shopify
+domain so concurrent reporting jobs share tokens safely. Shopify's plan,
+query cost limits, app scopes, and store permissions still apply. Raising
+these settings increases resource usage; set a Railway usage cap and monitor
+real dashboard performance before raising capacity.
+
+### Hosting and operational controls
+
+- Seal bearer and Shopify client secret variables in Railway after securely
+  recording or preparing to rotate them. They still reach deployed code;
+  they are not copied into PR previews/duplicated services. Never copy live
+  credentials into a security-test environment.
+- The bearer token remains a shared credential, not an individual identity.
+  Store-level access cannot be inferred from Claude's connector user. Restrict
+  the Claude connector to trusted users authorized for both stores; replace
+  shared authorization with per-user OAuth before granting differing access.
+- Add an inbound Railway edge rule allowing Claude's published outbound IP
+  ranges if the plan supports it. Keep bearer auth enabled: these ranges
+  identify Anthropic infrastructure, not an individual organization.
+  Do not rely on unverified forwarded IP headers inside application code.
+  Reference: https://platform.claude.com/docs/en/api/ip-addresses and
+  https://docs.railway.com/networking/edge-rules .
+- Shopify's separate app IP allowlist restricts Admin API access to approved
+  source networks. Railway stable **outbound** IPs require its Pro plan;
+  do not enable a Shopify allowlist until a fixed outbound address is verified.
+  Reference: https://help.shopify.com/en/manual/apps/securing-custom-apps and
+  https://docs.railway.com/networking/static-outbound-ips .
+- Require MFA/passkeys and reviewed changes on the GitHub deployment branch.
+  Avoid automatic deploys from a review branch containing unverified changes.
+  Keep Railway access restricted. Anyone authorized to deploy code may be able
+  to access runtime credentials, including sealed variables.
+- Review Railway logs for tool name, configured shop alias, outcome and
+  duration. Authentication rejects are sampled and aggregated. Application
+  audit logs do not record bearer values, request bodies, GraphQL arguments,
+  or Shopify responses. Railway and Claude have separate logging/retention
+  policies; do not share private chat outputs outside the intended workspace.
+- Re-run the test suite and dependency audit before each release. Keep the
+  container base image and pinned packages patched. The allowlist and tests
+  are defense-in-depth, not a guarantee against future vulnerabilities.
+- If a credential may have leaked, rotate the bearer in Railway and Claude,
+  rotate the Shopify app secret (update both aliases), and review access logs.
+  To stop access immediately, disable the connector/service or uninstall the
+  Shopify app from both affected stores as appropriate.

@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import time
+import threading
 from urllib.parse import urlparse
 
 import httpx
@@ -90,9 +91,10 @@ def test_authentication_and_host_origin(remote_config, monkeypatch):
     asyncio.run(run())
 
 
-def test_all_six_tools_and_store_isolation(remote_config, monkeypatch):
+def test_remote_tools_and_store_isolation(remote_config, monkeypatch, caplog):
     exchanges = {"d2c": 0, "b2b": 0}
     calls = []
+    parallel_barrier = threading.Barrier(2, timeout=5)
 
     def fake_post(url, **kwargs):
         alias = urlparse(url).hostname.split(".")[0].split("-")[1]
@@ -121,10 +123,22 @@ def test_all_six_tools_and_store_isolation(remote_config, monkeypatch):
                 data = {"node": {"id": body["variables"]["id"], "status": "COMPLETED"}}
             elif "ShopifyQL" in query:
                 data = {"shopifyqlQuery": {"tableData": {"rows": [{"sales": 17 if alias == "d2c" else 29}]}}}
+            elif "orders(" in query:
+                if "Parallel" in query:
+                    parallel_barrier.wait()
+                amount = "100.00" if alias == "d2c" else "250.00"
+                data = {"orders": {"nodes": [{"currentTotalPriceSet":
+                         {"shopMoney": {"amount": amount, "currencyCode": "USD"}}}],
+                         "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+            elif "inventoryItems(" in query:
+                data = {"inventoryItems": {"nodes": [{"sku": f"Fixture-{alias}",
+                         "inventoryLevels": {"nodes": [{"location": {"name": f"{alias} warehouse"},
+                         "quantities": [{"name": "available", "quantity": 12}]}]}}]}}
             else:
                 data = {"products": {"nodes": [{"title": f"Product {alias.upper()}"}]}}
             payload = {"data": data}
         response._content = json.dumps(payload).encode()
+        response._content_consumed = True
         return response
 
     monkeypatch.setattr(requests, "post", fake_post)
@@ -142,8 +156,7 @@ def test_all_six_tools_and_store_isolation(remote_config, monkeypatch):
                         tools = await client.list_tools()
                         assert {t.name for t in tools.tools} == {
                             "shopify_list_stores", "shopify_graphql_query",
-                            "shopify_graphql_introspect", "shopify_bulk_query",
-                            "shopify_bulk_poll", "shopify_shopifyql",
+                            "shopify_graphql_introspect", "shopify_shopifyql",
                         }
 
                         async def call(name, args):
@@ -164,16 +177,32 @@ def test_all_six_tools_and_store_isolation(remote_config, monkeypatch):
                             assert result["data"]["__type"]["name"] == "Product"
                             result = await call("shopify_shopifyql", {"shop": alias, "query": "FROM sales SHOW total_sales"})
                             assert result["data"]["shopifyqlQuery"]["tableData"]["rows"][0]["sales"] == (17 if alias == "d2c" else 29)
-                        result = await call("shopify_bulk_query", {"shop": "d2c", "query": query})
-                        operation_id = result["data"]["bulkOperationRunQuery"]["bulkOperation"]["id"]
-                        result = await call("shopify_bulk_poll", {"shop": "d2c", "operation_id": operation_id})
-                        assert result["data"]["node"]["status"] == "COMPLETED"
+                        # Cloud mode deliberately does not expose presigned bulk exports.
+                        for tool in ("shopify_bulk_query", "shopify_bulk_poll"):
+                            result = await client.call_tool(tool, {"shop": "d2c"})
+                            assert result.isError
 
+                        # Independent concurrent dashboard calls preserve store attribution.
+                        orders = "query Parallel { orders(first:250) { nodes { currentTotalPriceSet { shopMoney { amount currencyCode } } } pageInfo { hasNextPage endCursor } } }"
+                        results = await asyncio.gather(*[
+                            call("shopify_graphql_query", {"shop": alias, "query": orders})
+                            for alias in ("d2c", "b2b")
+                        ])
+                        assert [r["data"]["orders"]["nodes"][0]["currentTotalPriceSet"]["shopMoney"]["amount"]
+                                for r in results] == ["100.00", "250.00"]
+                        inv = '{ inventoryItems(first:250) { nodes { sku inventoryLevels(first:20) { nodes { location { name } quantities(names:["available"]) { name quantity } } } } } }'
+                        result = await call("shopify_graphql_query", {"shop": "b2b", "query": inv})
+                        assert result["data"]["inventoryItems"]["nodes"][0]["sku"] == "Fixture-b2b"
                         before = len(calls)
                         for args in ({"query": query}, {"query": query, "shop": "unknown"},
-                                     {"query": 'mutation { productDelete(input: {}) { deletedProductId } }', "shop": "d2c"}):
+                                     {"query": 'mutation { productDelete(input: {}) { deletedProductId } }', "shop": "d2c"},
+                                     {"query": "{ orders(first:10) { nodes { hidden: email } } }", "shop": "d2c"},
+                                     {"query": "{ orders(first:10) { nodes { shippingAddress { phone } } } }", "shop": "b2b"},
+                                     {"query": '{ orders(first:10, query:"email:private@example.test") { nodes { id } } }', "shop": "b2b"}):
                             result = await client.call_tool("shopify_graphql_query", args)
                             assert result.isError, result
+                        result = await client.call_tool("shopify_shopifyql", {"shop": "d2c", "query": "FROM customers SHOW email"})
+                        assert result.isError
                         assert len(calls) == before
                         assert exchanges == {"d2c": 1, "b2b": 1}
                         # Expire only one shop token and confirm separate renewal.
@@ -182,4 +211,23 @@ def test_all_six_tools_and_store_isolation(remote_config, monkeypatch):
                         await call("shopify_graphql_query", {"shop": "b2b", "query": query})
                         assert exchanges == {"d2c": 2, "b2b": 1}
 
+    asyncio.run(run())
+    assert remote_config not in caplog.text
+    assert "mock-D2C-secret" not in caplog.text
+    assert "private@example.test" not in caplog.text
+    assert "query Parallel" not in caplog.text
+    assert "tool=shopify_graphql_query shop=d2c outcome=ok" in caplog.text
+
+
+def test_large_request_denied_before_shopify(remote_config, monkeypatch):
+    monkeypatch.setenv("MCP_MAX_REQUEST_BYTES", "65536")
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: pytest.fail("Reached Shopify"))
+    app = remote.create_app()
+    async def run():
+        auth = {"Authorization": f"Bearer {remote_config}", "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream"}
+        async with app.app.router.lifespan_context(app.app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                result = await client.post("/mcp", headers=auth, content=b"x" * 70000)
+                assert result.status_code == 413
     asyncio.run(run())

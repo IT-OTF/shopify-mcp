@@ -20,6 +20,8 @@ import time
 import logging
 import math
 import re
+from contextvars import ContextVar
+from threading import Lock
 
 from graphql import parse, GraphQLSyntaxError
 from graphql.language.ast import OperationDefinitionNode
@@ -38,6 +40,8 @@ STORE_ALIAS_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 REQUEST_TIMEOUT_ENV_VAR = "SHOPIFY_REQUEST_TIMEOUT_SECONDS"
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
 MAX_QUERY_BYTES = 100_000
+# Set only inside the remote tool wrapper. Local stdio is unchanged.
+REMOTE_RESPONSE_LIMIT: ContextVar[int | None] = ContextVar("remote_response_limit", default=None)
 MAX_THROTTLE_RETRIES = 3
 TOKEN_REFRESH_BUFFER_SECONDS = 120.0
 SINGLE_STORE_ALIAS = "default"
@@ -68,6 +72,9 @@ _TOKEN_CACHE: dict[str, dict[str, Any]] = {}
 # Per-store metadata cache. Shape: {domain: {"name": str|None, "currency": str|None}}.
 # `name` is the merchant's own shop.name; None if the fetch failed.
 _STORE_META: dict[str, dict[str, str | None]] = {}
+_TOKEN_LOCKS: dict[str, Any] = {}
+_TOKEN_LOCKS_GUARD = Lock()
+_STORE_META_LOCK = Lock()
 
 
 # --- Security helpers ---
@@ -323,7 +330,8 @@ def _exchange_client_credentials(cfg: dict[str, str]) -> tuple[str, float]:
         resp.raise_for_status()
         payload = resp.json()
     except requests.exceptions.RequestException as e:
-        safe_err = _redact(str(e))
+        safe_err = ("upstream authentication error" if REMOTE_RESPONSE_LIMIT.get() is not None
+                    else _redact(str(e)))
         LOGGER.error("Token exchange failed for %s: %s", domain, safe_err)
         raise requests.exceptions.RequestException(
             f"Shopify token exchange failed: {safe_err}. "
@@ -346,23 +354,32 @@ def _get_access_token(cfg: dict[str, str], force_refresh: bool = False) -> str:
         return cfg["access_token"]
 
     domain = cfg["domain"]
-    now = time.time()
-    cache = _TOKEN_CACHE.get(domain)
-    if (
-        not force_refresh
-        and cache is not None
-        and cache.get("token")
-        and now < cache.get("expires_at", 0.0)
-    ):
-        return cache["token"]
+    with _token_lock(domain):
+        now = time.time()
+        cache = _TOKEN_CACHE.get(domain)
+        if (
+            not force_refresh
+            and cache is not None
+            and cache.get("token")
+            and now < cache.get("expires_at", 0.0)
+        ):
+            return cache["token"]
 
-    token, expires_at = _exchange_client_credentials(cfg)
-    _TOKEN_CACHE[domain] = {"token": token, "expires_at": expires_at}
-    return token
+        token, expires_at = _exchange_client_credentials(cfg)
+        _TOKEN_CACHE[domain] = {"token": token, "expires_at": expires_at}
+        return token
 
 
-def _invalidate_token(domain: str) -> None:
-    _TOKEN_CACHE.pop(domain, None)
+def _token_lock(domain: str):
+    with _TOKEN_LOCKS_GUARD:
+        return _TOKEN_LOCKS.setdefault(domain, Lock())
+
+
+def _invalidate_token(domain: str, failed_token: str | None = None) -> None:
+    with _token_lock(domain):
+        cached = _TOKEN_CACHE.get(domain)
+        if failed_token is None or (cached and cached.get("token") == failed_token):
+            _TOKEN_CACHE.pop(domain, None)
 
 
 def _fetch_shop_meta(cfg: dict[str, str]) -> dict[str, str | None]:
@@ -375,7 +392,9 @@ def _fetch_shop_meta(cfg: dict[str, str]) -> dict[str, str | None]:
     try:
         payload = _graphql_call(cfg, query, None, None)
     except Exception as e:
-        LOGGER.warning("shop-meta fetch failed for %s: %s", cfg["domain"], _redact(str(e)))
+        detail = ("upstream request failed" if REMOTE_RESPONSE_LIMIT.get() is not None
+                  else _redact(str(e)))
+        LOGGER.warning("shop-meta fetch failed for %s: %s", cfg["domain"], detail)
         return {"name": None, "currency": None}
     shop = ((payload.get("data") or {}).get("shop")) or {}
     return {"name": shop.get("name"), "currency": shop.get("currencyCode")}
@@ -466,6 +485,7 @@ def _graphql_call(
             raise ValueError("variables must be a JSON object (dict)")
         body["variables"] = variables
 
+    response_limit = REMOTE_RESPONSE_LIMIT.get()
     for attempt in range(1, MAX_THROTTLE_RETRIES + 1):
         token = _get_access_token(cfg)
         headers = {
@@ -473,6 +493,7 @@ def _graphql_call(
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        resp = None
         try:
             resp = requests.post(
                 url,
@@ -480,6 +501,7 @@ def _graphql_call(
                 headers=headers,
                 timeout=_get_timeout(),
                 allow_redirects=False,
+                stream=response_limit is not None,
             )
             if 300 <= resp.status_code < 400:
                 raise requests.exceptions.RequestException(
@@ -487,20 +509,37 @@ def _graphql_call(
                 )
             if resp.status_code == 401 and _retry_auth:
                 LOGGER.warning("401 from %s - refreshing token once", url)
-                _invalidate_token(domain)
+                _invalidate_token(domain, token)
+                if response_limit is not None:
+                    resp.close()
                 return _graphql_call(cfg, query, variables, api_version, _retry_auth=False)
             resp.raise_for_status()
-            payload = resp.json()
+            if response_limit is None:
+                payload = resp.json()
+            else:
+                # Bound decoded response bytes, not just compressed Content-Length.
+                received = bytearray()
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if len(received) + len(chunk) > response_limit:
+                        raise ValueError("Shopify response exceeded the remote size limit; paginate or select fewer fields")
+                    received.extend(chunk)
+                payload = json.loads(received)
         except requests.exceptions.RequestException as e:
-            safe_err = _redact(str(e))
+            safe_err = "upstream request failed" if response_limit is not None else _redact(str(e))
             LOGGER.error("GraphQL error %s: %s", url, safe_err)
             raise requests.exceptions.RequestException(
                 f"Shopify GraphQL request failed ({domain}): {safe_err}"
             ) from e
+        finally:
+            if resp is not None and response_limit is not None:
+                resp.close()
 
         errors = payload.get("errors")
         if _is_throttled(errors) and attempt < MAX_THROTTLE_RETRIES:
             sleep_s = _sleep_for_throttle(payload.get("extensions", {}).get("cost"))
+            if response_limit is not None and sleep_s > 30:
+                LOGGER.warning("Shopify throttle exceeded remote retry wait on %s", domain)
+                return payload  # Let the remote caller retry rather than occupying a worker indefinitely.
             LOGGER.warning(
                 "Throttled on %s (attempt %d) - sleeping %.1fs",
                 domain,
@@ -513,7 +552,7 @@ def _graphql_call(
         code = _extract_error_code(errors)
         if code == "ACCESS_DENIED" and _retry_auth:
             LOGGER.warning("ACCESS_DENIED from %s - refreshing token once", domain)
-            _invalidate_token(domain)
+            _invalidate_token(domain, token)
             return _graphql_call(cfg, query, variables, api_version, _retry_auth=False)
 
         return payload
@@ -547,13 +586,15 @@ def shopify_list_stores(refresh: bool = False) -> str:
             Use after a merchant renames a shop in the Shopify admin.
     """
     if refresh:
-        _STORE_META.clear()
+        with _STORE_META_LOCK:
+            _STORE_META.clear()
     out = []
     for alias, cfg in sorted(_STORES.items()):
         domain = cfg["domain"]
-        if domain not in _STORE_META:
-            _STORE_META[domain] = _fetch_shop_meta(cfg)
-        meta = _STORE_META[domain]
+        with _STORE_META_LOCK:
+            if domain not in _STORE_META:
+                _STORE_META[domain] = _fetch_shop_meta(cfg)
+            meta = _STORE_META[domain]
         auth = (
             "access_token"
             if cfg.get("access_token")
