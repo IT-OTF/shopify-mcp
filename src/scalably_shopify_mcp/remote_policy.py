@@ -36,6 +36,8 @@ TYPES: dict[str, dict[str, str | None]] = {
         productVariants="ProductVariantConnection", productVariant="ProductVariant",
         productVariantsCount="Count", collections="CollectionConnection", collection="Collection",
         orders="OrderConnection", order="Order", ordersCount="Count",
+        fulfillmentOrders="FulfillmentOrderConnection", fulfillmentOrder="FulfillmentOrder",
+        fulfillment="Fulfillment",
         draftOrders="DraftOrderConnection", draftOrder="DraftOrder",
         inventoryItems="InventoryItemConnection", inventoryItem="InventoryItem",
         inventoryLevel="InventoryLevel", locations="LocationConnection", location="Location",
@@ -84,7 +86,7 @@ TYPES: dict[str, dict[str, str | None]] = {
         "id name number createdAt processedAt updatedAt closedAt cancelledAt cancelReason "
         "displayFinancialStatus displayFulfillmentStatus currencyCode presentmentCurrencyCode "
         "test confirmed taxesIncluded sourceName currentSubtotal" "LineItemsQuantity "
-        "subtotalLineItemsQuantity totalWeight discountCodes",
+        "subtotalLineItemsQuantity totalWeight discountCodes tags",
         totalPriceSet="MoneyBag", currentTotalPriceSet="MoneyBag",
         subtotalPriceSet="MoneyBag", currentSubtotalPriceSet="MoneyBag",
         totalDiscountsSet="MoneyBag", currentTotalDiscountsSet="MoneyBag",
@@ -96,7 +98,28 @@ TYPES: dict[str, dict[str, str | None]] = {
         currentTotalDutiesSet="MoneyBag", originalTotalDutiesSet="MoneyBag",
         lineItems="LineItemConnection", refunds="Refund", shippingLines="ShippingLineConnection",
         discountApplications="DiscountApplicationConnection", purchasingEntity="PurchasingEntity",
+        fulfillmentOrders="FulfillmentOrderConnection", fulfillments="Fulfillment", fulfillmentsCount="Count",
     ),
+    # Reporting-only shipment and fulfillment fields. Destination/origin addresses,
+    # tracking URLs/numbers, event messages and delivery instructions stay private.
+    "FulfillmentOrder": fields(
+        "id orderId orderName orderProcessedAt status requestStatus createdAt updatedAt fulfillAt fulfillBy",
+        assignedLocation="FulfillmentOrder" + "AssignedLocation", deliveryMethod="DeliveryMethod",
+        lineItems="FulfillmentOrderLineItem" + "Connection", fulfillments="FulfillmentConnection", order="Order",
+    ),
+    "FulfillmentOrder" + "AssignedLocation": fields("name", location="Location"),
+    "DeliveryMethod": fields("methodType minDeliveryDateTime maxDeliveryDateTime"),
+    "FulfillmentOrderLineItem": fields(
+        "id createdAt inventoryItemId productTitle sku variantTitle vendor requiresShipping totalQuantity remainingQuantity",
+        lineItem="LineItem", variant="ProductVariant",
+    ),
+    "Fulfillment": fields(
+        "id name status displayStatus createdAt updatedAt deliveredAt estimatedDeliveryAt inTransitAt totalQuantity requiresShipping",
+        location="Location", fulfillmentLineItems="FulfillmentLineItemConnection",
+        fulfillmentOrders="FulfillmentOrderConnection", order="Order",
+    ),
+    "FulfillmentLineItem": fields("id createdAt quantity", lineItem="LineItem",
+                                  originalTotalSet="MoneyBag", discountedTotalSet="MoneyBag"),
     "LineItem": fields(
         "id title name sku vendor quantity currentQuantity refundableQuantity unfulfilledQuantity "
         "variantTitle taxable requiresShipping isGiftCard",
@@ -158,7 +181,7 @@ TYPES: dict[str, dict[str, str | None]] = {
 }
 NODE_TYPES = {"Product", "ProductVariant", "Collection", "InventoryItem", "InventoryLevel",
               "Location", "Order", "DraftOrder", "Company", "CompanyLocation", "GiftCard",
-              "DiscountNode", "DiscountCodeNode", "DiscountAutomaticNode"}
+              "DiscountNode", "DiscountCodeNode", "DiscountAutomaticNode", "FulfillmentOrder", "Fulfillment"}
 POLYMORPHIC = {
     "Node": NODE_TYPES,
     "PurchasingEntity": {"PurchasingCompany"},
@@ -172,6 +195,7 @@ POLYMORPHIC = {
 CONNECTION_NODES = (
     "Product", "ProductVariant", "Collection", "InventoryItem", "InventoryLevel", "Location", "Order",
     "LineItem", "ShippingLine", "RefundLineItem", "DraftOrder", "DraftOrderLineItem",
+    "FulfillmentOrder", "Fulfillment", "FulfillmentOrderLineItem", "FulfillmentLineItem",
     "Company", "CompanyLocation", "GiftCard", "DiscountNode", "DiscountCodeNode", "DiscountAutomaticNode", "DiscountApplication",
 )
 for node in CONNECTION_NODES:
@@ -183,7 +207,9 @@ for node in CONNECTION_NODES:
 SENSITIVE_FILTERS = {
     "Order": {"id", "name", "created_at", "updated_at", "processed_at", "cancelled_at",
               "closed_at", "financial_status", "fulfillment_status", "status", "source_name",
-              "test", "location_id", "sku", "discount_code", "sales_channel", "return_status"},
+              "test", "location_id", "sku", "discount_code", "sales_channel", "return_status", "tag", "tag_not"},
+    "FulfillmentOrder": {"id", "assigned_location_id", "status", "updated_at"},
+    "Fulfillment": {"created_at", "updated_at"},
     "DraftOrder": {"id", "name", "created_at", "updated_at", "status", "source_name"},
     "Company": {"id", "name", "created_at", "updated_at"},
     "CompanyLocation": {"id", "name", "created_at", "updated_at"},
@@ -315,6 +341,16 @@ def validate_graphql(query: str, variables: dict[str, Any] | None = None) -> Non
                 if name == "ordersCount":
                     search_type = "Order"
                 _check_filter(args["query"], search_type)
+            if current == "Order" and name == "fulfillments":
+                # This Shopify field is a list, not a cursor connection. Require
+                # an explicit first limit and include it in the fan-out budget.
+                page = args.get("first")
+                if "last" in args or type(page) is not int or not 1 <= page <= 250:
+                    raise PolicyError("Order.fulfillments requires first between 1 and 250")
+                next_rows *= page
+                estimated_rows += next_rows
+                if next_rows > 25000 or estimated_rows > 50000:
+                    raise PolicyError("Query has too much nested fan-out; fetch smaller pages")
             if child and child.endswith("Connection"):
                 bare = child.removesuffix("Connection")
                 # Standard Shopify pagination: allow full pages, but cap combined

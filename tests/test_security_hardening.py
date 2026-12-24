@@ -216,3 +216,63 @@ def test_request_limit_configuration(monkeypatch):
     monkeypatch.setenv("MCP_MAX_CONCURRENT", "0")
     with pytest.raises(RuntimeError, match="MCP_MAX_CONCURRENT"):
         remote.Limits.from_env()
+
+@pytest.mark.parametrize("query,variables", [
+    ('{ orders(first:20, query:"tag:wholesale AND tag_not:cancelled") { nodes { id tags } } }', None),
+    ("""query Report($n:Int!, $q:String!) {
+        orders(first:50,query:$q) {
+          nodes {
+            id tags
+            fulfillmentOrders(first:10) {
+              nodes {
+                status requestStatus fulfillBy
+                assignedLocation { name location { id name } }
+                deliveryMethod { methodType }
+                lineItems(first:20) { nodes { sku totalQuantity remainingQuantity lineItem { id sku } } }
+              }
+              pageInfo { hasNextPage endCursor }
+            }
+            fulfillments(first:$n) {
+              status displayStatus createdAt deliveredAt estimatedDeliveryAt totalQuantity
+              location { id name }
+              fulfillmentLineItems(first:10) { nodes { quantity lineItem { sku } } }
+            }
+            fulfillmentsCount { count }
+          }
+        }
+      }""", {"n": 10, "q": "tag:wholesale"}),
+    ('{ fulfillmentOrders(first:25,includeClosed:true,query:"status:OPEN updated_at:>=2026-12-01") { nodes { orderId order { name tags } fulfillments(first:10) { nodes { displayStatus } } } pageInfo { hasNextPage endCursor } } }', None),
+    ('{ fulfillmentOrder(id:"gid://shopify/FulfillmentOrder/1") { status assignedLocation { name } } }', None),
+    ('{ fulfillment(id:"gid://shopify/Fulfillment/1") { status totalQuantity } }', None),
+    ('{ node(id:"gid://shopify/FulfillmentOrder/1") { ... on FulfillmentOrder { status } } }', None),
+    ('query ($n:Int=10) { order(id:"gid://shopify/Order/1") { fulfillments(first:$n,query:"created_at:>=2026-12-01") { ...Shipment } } } fragment Shipment on Fulfillment { status createdAt }', {}),
+])
+def test_approved_fulfillment_reporting(query, variables):
+    validate_graphql(query, variables)
+
+
+@pytest.mark.parametrize("query,variables", [
+    ('{ orders(first:10) { nodes { tags email } } }', None),
+    ('{ orders(first:10) { nodes { fulfillmentOrders(first:10) { nodes { destination { address1 } } } } } }', None),
+    ('{ fulfillmentOrders(first:10) { nodes { private: destination { firstName lastName phone } } } }', None),
+    ('{ fulfillmentOrders(first:10) { nodes { assignedLocation { address1 } } } }', None),
+    ('{ fulfillmentOrders(first:10) { nodes { deliveryMethod { additionalInformation { instructions } } } } }', None),
+    ('{ fulfillmentOrders(first:10) { nodes { order { customer { email } } } } }', None),
+    ('{ orders(first:10) { nodes { fulfillments(first:10) { trackingInfo { number url } } } } }', None),
+    ('{ orders(first:10) { nodes { fulfillments(first:10) { originAddress { address1 } } } } }', None),
+    ('{ fulfillment(id:"gid://shopify/Fulfillment/1") { order { shippingAddress { phone } } } }', None),
+    ('{ fulfillmentOrder(id:"gid://shopify/FulfillmentOrder/1") { lineItems(first:10) { nodes { lineItem { customAttributes { key value } } } } } }', None),
+    ('{ fulfillmentOrder(id:"gid://shopify/FulfillmentOrder/1") { ...Private } } fragment Private on FulfillmentOrder { masked: destination { email } }', None),
+    ('{ fulfillmentOrders(first:10, query:"email:private@example.test") { nodes { id } } }', None),
+    ('query ($q:String!) { order(id:"gid://shopify/Order/1") { fulfillments(first:10, query:$q) { status } } }', {"q": "email:private@example.test"}),
+    ('{ orders(first:250) { nodes { fulfillments(first:250) { status } } } }', None),
+    ('{ orders(first:1) { nodes { fulfillments { status } } } }', None),
+    ('query ($n:Int!) { orders(first:1) { nodes { fulfillments(first:$n) { status } } } }', {"n": 251}),
+    ('{ orders(first:1) { nodes { fulfillments(first:0) { status } } } }', None),
+    ('{ fulfillmentOrders(first:250) { nodes { fulfillments(first:250) { status } } } }', None),
+    ('mutation { tagsAdd(id:"gid://shopify/Order/1",tags:["sample"]) { node { id } } }', None),
+    ('mutation { fulfillmentCreate(fulfillment:{}) { fulfillment { id } } }', None),
+])
+def test_fulfillment_reporting_preserves_privacy_and_budgets(query, variables):
+    with pytest.raises(PolicyError):
+        validate_graphql(query, variables)
